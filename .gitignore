@@ -1,0 +1,9 @@
+dist/
+*.asi
+*.obj
+*.lib
+*.exp
+*.pdb
+*.log
+*.zip
+*_state.ini

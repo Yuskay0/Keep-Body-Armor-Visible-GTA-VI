@@ -1,0 +1,33 @@
+# Keep Body Armor Visible (GTA VI Build 1.0.2.1 · VODKA / VISE)
+# Keeps body armor vests visually on your character when armor drops to 0 or after death/respawn,
+# and lets you equip, remove, and cycle all 4 official store vests per character anytime.
+
+enabled = true
+player_only = true
+
+# Hotkeys (set to "none" to disable):
+# K       = put on / take off body armor vest
+# J / L   = switch between the 4 official store body armor vests (separate sets for Jason & Lucia)
+toggle_key = "K"
+prev_style_key = "J"
+next_style_key = "L"
+
+# When equipping/switching a vest via hotkeys or after respawn:
+# true  = grants the vest's armor protection (default)
+# false = purely visual accessory (0 armor points added; buying real armor in-game still works normally)
+grant_armor_protection = true
+
+# Keep vest visually on when real armor breaks to 0
+keep_on_break = true
+
+# Automatically restore your worn vest after death / hospital respawn / character switch
+keep_after_death = true
+
+# Save worn vest state per character (Jason / Lucia) across game restarts
+remember_across_sessions = true
+
+# Allow game cutscenes to temporarily hide the vest
+allow_removal_in_cutscenes = false
+
+# Write diagnostic log to keep_armor_visible.log
+debug_log = false

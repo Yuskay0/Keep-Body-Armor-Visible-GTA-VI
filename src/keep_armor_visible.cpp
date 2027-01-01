@@ -17,8 +17,8 @@ constexpr uintptr_t kRvaGetPedOutfit           = 0x050A16E0; // uint8_t*(u32 ped
 constexpr uintptr_t kRvaGetOutfitItemByTag     = 0x027A9410; // void(void* outfitC8, u32 tagHash, OutfitItemSnap* out)
 constexpr uintptr_t kRvaIsLocalPlayer          = 0x04E238F0; // u8(u32 pedId)
 constexpr uintptr_t kRvaGetPedState            = 0x04E23950; // u8(u32 pedId)
-constexpr uintptr_t kRvaSetPedArmorSlot        = 0x02B84BA0; // void(void* ped, int slotIdx, float val, u8 updateMax)
-constexpr uintptr_t kRvaClearArmorCache        = 0x02B84A70; // void(u32 pedId)
+constexpr uintptr_t kRvaRefreshPedArmor        = 0x00C65570; // void(void* ped) — safe, no-op if CHealthComponent is null
+constexpr uintptr_t kRvaCheckArmorTag          = 0x00FE1CF0; // u8(void* ped, void* armorDef) — checks outfit tag for armor protection
 constexpr uintptr_t kRvaPromptPostUpdate       = 0x006FAB50; // main-thread per-frame tick (unused by YuTV)
 
 constexpr uintptr_t kRvaCallerOnArmorBroken        = 0x04BBD515;
@@ -87,6 +87,7 @@ HANDLE g_thread = nullptr;
 // Main-thread state (PromptMgr::PostUpdate)
 bool g_selfAction = false;
 CharArmorState g_charState[2]{}; // [0] = Jason (male), [1] = Lucia (female)
+std::atomic<bool> g_cosmeticVest[2] = { false, false }; // true while a mod-equipped vest should grant 0 armor
 
 uint32_t g_lastPedId = 0;
 int      g_lastSlot = -1;
@@ -95,7 +96,6 @@ uint32_t g_lastWornVar  = 0;
 uint64_t g_pedChangedTick = 0;
 uint64_t g_lastScanTick = 0;
 uint64_t g_actionCooldownUntil = 0;
-uint64_t g_zeroArmorUntil = 0;
 uint64_t g_lastRestoreTryTick = 0;
 int      g_restoreRetries = 0;
 bool     g_prevToggleDown = false;
@@ -107,6 +107,8 @@ using RemoveCollItemsWithTagFn = uint8_t(*)(uint32_t collHandle, uint32_t tagHas
 using RemovePedTagByPtrFn      = void(*)(void* ped, uint32_t tagHash, void* a3, uint32_t a4);
 using RemovePedTagByIdFn       = void(*)(uint32_t pedId, uint32_t tagHash);
 using RemoveCollTaggedItemsFn  = uint8_t(*)(uint32_t collHandle, uint32_t tagHash, void* outRemoved);
+using ModifyPedOutfitFn        = uint8_t(*)(uint32_t pedId, uint8_t isAdd, uint32_t itemHash, uint32_t varHash, uint32_t tagRemove);
+using CheckArmorTagFn          = uint8_t(*)(void* ped, void* armorDef);
 using PromptPostUpdateFn       = void(*)(uint8_t* mgr, float dt);
 
 RemoveOutfitTagFn        g_origRemoveOutfitTag        = nullptr;
@@ -114,6 +116,8 @@ RemoveCollItemsWithTagFn g_origRemoveCollItemsWithTag = nullptr;
 RemovePedTagByPtrFn      g_origRemovePedTagByPtr      = nullptr;
 RemovePedTagByIdFn       g_origRemovePedTagById       = nullptr;
 RemoveCollTaggedItemsFn  g_origRemoveCollTaggedItems  = nullptr;
+ModifyPedOutfitFn        g_origModifyPedOutfit        = nullptr;
+CheckArmorTagFn          g_origCheckArmorTag          = nullptr;
 PromptPostUpdateFn       g_origPromptPostUpdate       = nullptr;
 
 // ---------- Leaf SEH Helpers (no C++ destructors inside __try) ----------
@@ -206,15 +210,44 @@ bool FindLocalPlayerPedSafe(void*& outPedPtr, uint32_t& outPedId, int& outSlot) 
     return false;
 }
 
-void ZeroPedArmorSafe(void* pedPtr, uint32_t pedId) {
-    if (!g_img.base || !pedPtr || pedId == 0) return;
+int GetPedCharSlotSafe(void* pedPtr) {
+    if (!pedPtr) return -1;
     __try {
-        auto fnSetArmor = reinterpret_cast<void(*)(void*, int, float, uint8_t)>(g_img.base + kRvaSetPedArmorSlot);
-        auto fnClrCache = reinterpret_cast<void(*)(uint32_t)>(g_img.base + kRvaClearArmorCache);
-        for (int s = 0; s <= 5; ++s) {
-            fnSetArmor(pedPtr, s, 0.0f, 0);
-        }
-        fnClrCache(pedId);
+        const uint8_t* ped = reinterpret_cast<const uint8_t*>(pedPtr);
+        const uint8_t* modelInfo = *reinterpret_cast<const uint8_t* const*>(ped + 0x20);
+        if (!modelInfo) return -1;
+        return (modelInfo[0x294] & 0x04u) != 0 ? 0 : 1;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+bool IsBodyArmorDefSafe(void* armorDef) {
+    if (!armorDef) return false;
+    __try {
+        const uint8_t* p = reinterpret_cast<const uint8_t*>(armorDef);
+        uint32_t slotIdx = *reinterpret_cast<const uint32_t*>(p + 0x00);
+        uint32_t tagHash = *reinterpret_cast<const uint32_t*>(p + 0x10);
+        return (slotIdx == 1u) || (tagHash == kBodyArmorTagHash);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int FindVestOwnerSlot(uint32_t itemHash) {
+    if (itemHash == 0) return -1;
+    for (int i = 0; i < 4; ++i) {
+        if (kJasonVests[i].itemHash == itemHash) return 0;
+        if (kLuciaVests[i].itemHash == itemHash) return 1;
+    }
+    return -1;
+}
+
+void CallRefreshPedArmorSafe(void* pedPtr) {
+    if (!g_img.base || !pedPtr) return;
+    __try {
+        auto fn = reinterpret_cast<void(*)(void*)>(g_img.base + kRvaRefreshPedArmor);
+        fn(pedPtr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {}
 }
 
@@ -247,7 +280,9 @@ uint8_t QueryPedStateSafe(uint32_t pedId) {
 uint8_t CallModifyPedOutfitSafe(uint32_t pedId, uint8_t isAdd, uint32_t itemHash, uint32_t varHash, uint32_t tagRemove) {
     if (!g_img.base || pedId == 0) return 0;
     __try {
-        auto fn = reinterpret_cast<uint8_t(*)(uint32_t, uint8_t, uint32_t, uint32_t, uint32_t)>(g_img.base + kRvaModifyPedOutfit);
+        auto fn = g_origModifyPedOutfit
+            ? g_origModifyPedOutfit
+            : reinterpret_cast<ModifyPedOutfitFn>(g_img.base + kRvaModifyPedOutfit);
         return fn(pedId, isAdd, itemHash, varHash, tagRemove);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
@@ -313,17 +348,21 @@ void LoadCharStates() {
 
 // ---------- Equip / Remove / Cycle (Main Thread Only) ----------
 
-bool EquipVestNow(void* pedPtr, uint32_t pedId, uint32_t itemHash, uint32_t varHash, uint64_t now) {
+bool EquipVestNow(void* pedPtr, uint32_t pedId, int slot, uint32_t itemHash, uint32_t varHash, uint64_t now) {
     if (pedId == 0 || itemHash == 0) return false;
+    if (slot == 0 || slot == 1) {
+        g_cosmeticVest[slot].store(!g_cfg.grant_armor_protection, std::memory_order_release);
+    }
+
     g_selfAction = true;
     CallModifyPedOutfitSafe(pedId, 0, 0, 0, kBodyArmorTagHash);
     uint8_t added = CallModifyPedOutfitSafe(pedId, 1, itemHash, varHash, 0);
     CallRefreshPedOutfitSafe(pedId);
     g_selfAction = false;
 
-    if (!g_cfg.grant_armor_protection) {
-        ZeroPedArmorSafe(pedPtr, pedId);
-        g_zeroArmorUntil = now + 900; // also clear right after async outfit refresh finishes
+    if (!g_cfg.grant_armor_protection && pedPtr) {
+        // Re-evaluate armor slots cleanly (never allocates CHealthComponent)
+        CallRefreshPedArmorSafe(pedPtr);
     }
 
     g_lastWornItem = itemHash;
@@ -363,8 +402,8 @@ void HandleToggleVest(void* pedPtr, uint32_t pedId, int slot, uint64_t now) {
             g_charState[slot].varHash  = cur.varHash;
         }
         g_charState[slot].wantArmor = false;
+        g_cosmeticVest[slot].store(false, std::memory_order_release);
         g_restoreRetries = 0;
-        g_zeroArmorUntil = 0;
         RemoveVestNow(pedId, now);
         SaveCharStates();
         if (g_cfg.debug_log) {
@@ -379,7 +418,7 @@ void HandleToggleVest(void* pedPtr, uint32_t pedId, int slot, uint64_t now) {
     uint32_t item = g_charState[slot].itemHash ? g_charState[slot].itemHash : presets[0].itemHash;
     uint32_t var  = g_charState[slot].itemHash ? g_charState[slot].varHash  : presets[0].varHash;
 
-    if (EquipVestNow(pedPtr, pedId, item, var, now)) {
+    if (EquipVestNow(pedPtr, pedId, slot, item, var, now)) {
         g_charState[slot].itemHash  = item;
         g_charState[slot].varHash   = var;
         g_charState[slot].wantArmor = true;
@@ -411,7 +450,7 @@ void HandleCycleVest(void* pedPtr, uint32_t pedId, int slot, int dir, uint64_t n
         : ((curIdx + dir) % count + count) % count;
 
     const auto& p = presets[nextIdx];
-    if (EquipVestNow(pedPtr, pedId, p.itemHash, p.varHash, now)) {
+    if (EquipVestNow(pedPtr, pedId, slot, p.itemHash, p.varHash, now)) {
         g_charState[slot].itemHash  = p.itemHash;
         g_charState[slot].varHash   = p.varHash;
         g_charState[slot].wantArmor = true;
@@ -457,21 +496,14 @@ void OnMainThreadTick() {
     }
 
     bool anyKey = togglePressed || nextPressed || prevPressed;
-    bool needZero = (!g_cfg.grant_armor_protection && g_zeroArmorUntil != 0 && now < g_zeroArmorUntil);
-    if (!anyKey && !needZero && (now - g_lastScanTick < 250)) return;
-    if (!needZero) g_lastScanTick = now;
+    if (!anyKey && (now - g_lastScanTick < 250)) return;
+    g_lastScanTick = now;
 
     void* pedPtr = nullptr;
     uint32_t pedId = 0;
     int slot = -1;
     if (!FindLocalPlayerPedSafe(pedPtr, pedId, slot)) return;
     if (slot != 0 && slot != 1) return;
-
-    if (needZero) {
-        ZeroPedArmorSafe(pedPtr, pedId);
-        if (!anyKey && (now - g_lastScanTick < 250)) return;
-        g_lastScanTick = now;
-    }
 
     if (pedId != g_lastPedId || slot != g_lastSlot) {
         if (g_cfg.debug_log) {
@@ -535,7 +567,7 @@ void OnMainThreadTick() {
                     g_charState[slot].itemHash, g_charState[slot].varHash,
                     static_cast<unsigned>(pstate));
             }
-            EquipVestNow(pedPtr, pedId, g_charState[slot].itemHash, g_charState[slot].varHash, now);
+            EquipVestNow(pedPtr, pedId, slot, g_charState[slot].itemHash, g_charState[slot].varHash, now);
         }
     }
 }
@@ -612,6 +644,35 @@ uint8_t DetourRemoveCollTaggedItems(uint32_t collHandle, uint32_t tagHash, void*
     return g_origRemoveCollTaggedItems(collHandle, tagHash, outRemoved);
 }
 
+uint8_t DetourModifyPedOutfit(uint32_t pedId, uint8_t isAdd, uint32_t itemHash, uint32_t varHash, uint32_t tagRemove) {
+    if (!g_selfAction && g_cfg.enabled && isAdd != 0 && itemHash != 0) {
+        int ownerSlot = FindVestOwnerSlot(itemHash);
+        if (ownerSlot >= 0 && gta6::IsPlayerById(g_img.base, pedId)) {
+            // Player equipped/bought a real vest in-game -> restore real armor protection
+            if (g_cosmeticVest[ownerSlot].exchange(false, std::memory_order_acq_rel) && g_cfg.debug_log) {
+                g_log.Printf("Native vest equip detected (slot=%d item=0x%08X) -> cosmetic flag cleared",
+                    ownerSlot, itemHash);
+            }
+        }
+    }
+    return g_origModifyPedOutfit(pedId, isAdd, itemHash, varHash, tagRemove);
+}
+
+uint8_t DetourCheckArmorTag(void* ped, void* armorDef) {
+    if (g_cfg.enabled && !g_cfg.grant_armor_protection && ped && armorDef) {
+        if (g_cosmeticVest[0].load(std::memory_order_acquire) ||
+            g_cosmeticVest[1].load(std::memory_order_acquire)) {
+            if (IsBodyArmorDefSafe(armorDef) && gta6::IsPlayerPedPtr(g_img.base, ped)) {
+                int slot = GetPedCharSlotSafe(ped);
+                if ((slot == 0 || slot == 1) && g_cosmeticVest[slot].load(std::memory_order_acquire)) {
+                    return 0;
+                }
+            }
+        }
+    }
+    return g_origCheckArmorTag(ped, armorDef);
+}
+
 void DetourPromptPostUpdate(uint8_t* mgr, float dt) {
     g_origPromptPostUpdate(mgr, dt);
     OnMainThreadTick();
@@ -639,7 +700,7 @@ void LoadConfig() {
 DWORD WINAPI InitThread(LPVOID) {
     LoadConfig();
     g_log.Open(g_dir + L"\\keep_armor_visible.log", g_cfg.debug_log);
-    g_log.Printf("Keep Body Armor Visible v1.0.0 loaded (enabled=%d, player_only=%d, grant_armor=%d, on_break=%d, after_death=%d, toggle=0x%X, prev=0x%X, next=0x%X)",
+    g_log.Printf("Keep Body Armor Visible v1.0.1 loaded (enabled=%d, player_only=%d, grant_armor=%d, on_break=%d, after_death=%d, toggle=0x%X, prev=0x%X, next=0x%X)",
         g_cfg.enabled ? 1 : 0,
         g_cfg.player_only ? 1 : 0,
         g_cfg.grant_armor_protection ? 1 : 0,
@@ -666,6 +727,8 @@ DWORD WINAPI InitThread(LPVOID) {
     static const uint8_t kPrologue7AB680[7] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20 };
     static const uint8_t kPrologue7AB790[7] = { 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20 };
     static const uint8_t kPrologueAD8AB0[6] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55 };
+    static const uint8_t kPrologueF7BE60[6] = { 0x41, 0x57, 0x41, 0x56, 0x56, 0x57 };
+    static const uint8_t kPrologueFE1CF0[6] = { 0x56, 0x57, 0x48, 0x83, 0xEC, 0x28 };
     static const uint8_t kPrologue6FAB50[8] = { 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38 };
 
     int ok = 0;
@@ -679,10 +742,14 @@ DWORD WINAPI InitThread(LPVOID) {
             reinterpret_cast<void*>(&DetourRemovePedTagById), &g_origRemovePedTagById, &g_log, "RemovePedTagById")) ++ok;
     if (g_hooks.Install(g_img.base + kRvaRemoveCollTaggedItems, kPrologueAD8AB0, sizeof(kPrologueAD8AB0), sizeof(kPrologueAD8AB0),
             reinterpret_cast<void*>(&DetourRemoveCollTaggedItems), &g_origRemoveCollTaggedItems, &g_log, "RemoveCollTaggedItems")) ++ok;
+    if (g_hooks.Install(g_img.base + kRvaModifyPedOutfit, kPrologueF7BE60, sizeof(kPrologueF7BE60), sizeof(kPrologueF7BE60),
+            reinterpret_cast<void*>(&DetourModifyPedOutfit), &g_origModifyPedOutfit, &g_log, "ModifyPedOutfit")) ++ok;
+    if (g_hooks.Install(g_img.base + kRvaCheckArmorTag, kPrologueFE1CF0, sizeof(kPrologueFE1CF0), sizeof(kPrologueFE1CF0),
+            reinterpret_cast<void*>(&DetourCheckArmorTag), &g_origCheckArmorTag, &g_log, "CheckArmorTag")) ++ok;
     if (g_hooks.Install(g_img.base + kRvaPromptPostUpdate, kPrologue6FAB50, sizeof(kPrologue6FAB50), sizeof(kPrologue6FAB50),
             reinterpret_cast<void*>(&DetourPromptPostUpdate), &g_origPromptPostUpdate, &g_log, "PromptMgr::PostUpdate")) ++ok;
 
-    g_log.Printf("Wearable Body Armor active (%d/6 hooks installed).", ok);
+    g_log.Printf("Wearable Body Armor active (%d/8 hooks installed).", ok);
     return 0;
 }
 

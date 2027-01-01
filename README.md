@@ -3,6 +3,7 @@
 [![Build Keep Body Armor Visible](https://github.com/Yuskay0/Keep-Body-Armor-Visible-GTA-VI/actions/workflows/build.yml/badge.svg)](https://github.com/Yuskay0/Keep-Body-Armor-Visible-GTA-VI/actions/workflows/build.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![C++20](https://img.shields.io/badge/C%2B%2B20-x86__64--pc--windows--msvc-orange.svg)](src/keep_armor_visible.cpp)
+[![LibertyCity.net](https://img.shields.io/badge/LibertyCity.net-GTA%20VI%20Mods-2ea44f)](https://libertycity.net/files/gta-6/251952-keep-body-armor-visible.html)
 
 Simple mod for **GTA VI (build 1.0.2.1 · VODKA / VISE)** that keeps body armor visibly equipped on your character even after armor drops to 0 or after death/respawn — and lets you put on, remove, or switch between all 4 official store vests for Jason and Lucia anytime.
 
